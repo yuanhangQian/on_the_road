@@ -25,7 +25,7 @@ THE SOFTWARE.
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="theme-color" content="#0b1116">
-<title>ROAM · 乡野驰行 3.0</title>
+<title>ROAM · 乡野驰行 3.1</title>
 <link rel="icon" href="data:,">
 <style>:root{--accent:#daff54;--line:rgba(238,246,255,.21);--muted:#c3c8ce;--display:'Bahnschrift','Arial Narrow','Segoe UI',Arial,sans-serif;--pad:5.1vw;--panel:min(36vw,435px);--row:clamp(38px,5.52vh,53px)}
 *{box-sizing:border-box;outline-offset:4px}html,body{margin:0;background:#0c141b;overflow:hidden;width:100%;height:100%;font:14px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;color:white;user-select:none;touch-action:none}
@@ -231,7 +231,7 @@ body.incabin #ontour{right:2.2vw}body.incabin #ontour:hover{opacity:1}
 <main class="menu">
  <header>
   <div class="logo"><svg viewBox="0 0 60 36" fill="currentColor"><path d="M0 34 18 2h8L8 34zm13 0L31 2h25L39 11h-6L20 34zm12 0 11-19h17L36 25l-5 9z"/></svg>ROAM</div>
-  <div class="word">乡野驰行</div><span class="version">3.0</span>
+  <div class="word">乡野驰行</div><span class="version">3.1</span>
  </header>
  <div class="tools" id="utilities">
   <button id="inspectCar" title="近距离看车 I">看车 <kbd>I</kbd></button><button id="seat" aria-pressed="true" title="切换驾驶舱和跟车视角 K"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9.4"/><path d="M3 10q9-4 18 0M3 12q7 0 7.5 9m10.5-9q-7 0-7.5 9"/><circle cx="12" cy="12" r="2"/></svg><span id="viewText">驾驶舱</span><kbd>K</kbd></button>
@@ -965,14 +965,9 @@ function raceWall(){
  const side=sin(phys.yaw-p.yaw),radius=1+abs(side)*1.1;
  const l=clamp(p.d,lo+radius,hi-radius)-p.d;
  if(!l)return;
- const x=cos(p.yaw),z=-sin(p.yaw);
- phys.x+=l*x;phys.z+=l*z;
- const vn=phys.vx*x+phys.vz*z;
- if(vn*l<0){
-  phys.vx-=1.13*vn*x;phys.vz-=1.13*vn*z;
-  const slow=1-min(.43,abs(vn)*.017);phys.vx*=slow;phys.vz*=slow;phys.yawRate*=.53;
-  if(abs(vn)>2&&runTime-lastBump>.3){lastBump=runTime;if(state.sound)audio.hit(abs(vn))}
- }
+ const normal=Math.sign(l),offset=1.1*Math.sign(side*normal);
+ const impact=phys.contact(normal*cos(p.yaw),-normal*sin(p.yaw),abs(l),offset);
+ if(impact>2&&runTime-lastBump>.3){lastBump=runTime;if(state.sound)audio.hit(impact)}
 }
 function pitToggle(open){
  if(!race||race.busy)return;
@@ -1037,6 +1032,7 @@ function initRaceUI(){
  [...$('tyreList').children].forEach((b,i)=>b.onclick=()=>changeTyres(i));
  $('pitCall').onclick=boxNow;$('pitSkip').onclick=()=>pitToggle(false)
 }
+
 </script>
 <script>
 // The loop is sampled at 4 m. Build a smooth driveable path before baking rubber into the pavement.
@@ -4992,7 +4988,7 @@ function setupSeatControls(){
       this.pitch=this.roll=this.heave=0;
       this._dp=this._dr=this._dh=0;
       this._ax=this._ay=this._handle=this.steer=0;
-      this.spin=this.slip=this.throttle=this.braking=0;
+      this.spin=this.slip=this.throttle=this.braking=this._driveInput=0;
       this._change=this._shift=this._hold=0;
       this._abs=this._tc=this._esc=0;
       this.absActive=this.tcActive=this.escActive=this.drs=false;
@@ -5014,6 +5010,37 @@ function setupSeatControls(){
       if(direction<0&&rpm>c.redline*.98)return '降挡保护 · 请先减速';
       if(direction>0&&rpm<c.idle*.86)return '转速太低 · 请先加速';
       this.manual=true;this.changeGear(g);return 'M'+g
+    }
+    // The normal points out of the obstacle. Offset is measured forwards
+    // from the car centre to the contacting end of its collision capsule.
+    contact(nx,nz,depth,offset) {
+      this.x+=nx*depth; this.z+=nz*depth;
+      const sn=Math.sin(this.yaw),cs=Math.cos(this.yaw);
+      const lateral=-cs*nx+sn*nz,arm=offset*lateral;
+      const closing=-(this.vx*nx+this.vz*nz+arm*this.yawRate);
+      if(closing<=0) return 0;
+
+      // Cancel only inward motion at the contact point. Let a corner hit
+      // turn the car, but limit the kick from a high-speed impact.
+      const k=this.config.mass/this.config.inertia;
+      const bounce=1+.13*clamp((closing-1)/4);
+      const turn=clamp(bounce*closing*arm*k/(1+arm*arm*k),-.85,.85);
+      this.yawRate+=turn;
+
+      // A square hit has no lever, and in reverse the nose can snag as
+      // the tail swings clear. Allow a powered pivot only at crawl speed.
+      const into=Math.sign(this._driveInput)*(sn*nx+cs*nz);
+      const blocked=Math.max(clamp((into-.35)/.45),clamp(this.steer*lateral));
+      const crawl=clamp(1-Math.hypot(this.vx,this.vz)/3);
+      const pivot=1.25*this.steer*this._driveInput*blocked*crawl;
+      if(pivot*(pivot-this.yawRate)>0) this.yawRate=pivot;
+
+      const impulse=bounce*closing-arm*turn;
+      this.vx+=nx*impulse; this.vz+=nz*impulse;
+      const drag=1-Math.min(.4,closing*.013);
+      this.vx*=drag; this.vz*=drag;
+      this.speed=-sn*this.vx-cs*this.vz;
+      return closing;
     }
     step(dt,input={},env={}) {
       if(!(dt>0)) return;
@@ -5052,11 +5079,14 @@ function setupSeatControls(){
       const hillHold=absU<.30&&gas<.02&&hand<.10;
       this.throttle=follow(this.throttle,gas,dt,gas>this.throttle?.145:.071);
       this.braking=follow(this.braking,brake,dt,brake>this.braking?.082:.055);
+      this._driveInput=dir*Math.min(this.throttle,gas)*(1-hand);
 
-      // The input corresponds to a steering wheel with a speed-sensitive ratio.
-      // Cap the full-lock curvature at road speed, but retain parking lock.
-      const accel=G*mu*(assist?.97:1.12);
-      const deltaMax=Math.atan(1/(1.52+u*u/(L*accel)));
+      // Blend the two minimum radii instead of adding both penalties in tight
+      // turns. The virtual centre wheel has 41 degrees of parking lock.
+      const lockRadius=L/Math.tan(41*Math.PI/180);
+      const speedRadius=u*u/(G*mu*(assist?1.04:1.18));
+      const radius=.5*(lockRadius+speedRadius+Math.hypot(lockRadius,speedRadius));
+      const deltaMax=Math.atan2(L,radius);
       const response=clamp(input.sensitivity??2.4,1.8,3);
       const easing=stick*this._handle<0||Math.abs(stick)<Math.abs(this._handle);
       this._handle=follow(this._handle,stick,dt,easing?(stick*this._handle<0?.076:.109)*Math.sqrt(1.8/response):(.144+.024*clamp(absU/24))/response);
@@ -5076,7 +5106,7 @@ function setupSeatControls(){
       const slipCorrection=Math.sign(rearSlide)*Math.max(0,Math.abs(rearSlide)-slideTolerance);
       const feedback=assist?clamp(((targetYaw-r)*.122+.62*slipCorrection)*Math.sign(u),-.135,.135):0;
       const desired=angular+atSpeed*(feedback+this._handle*(c.awd?.005:.001));
-      const rate=2.15*dt*Math.sqrt(response);
+      const rate=2.85*dt*Math.sqrt(response);
       this.steer+=clamp(desired-this.steer,-rate,rate);
       const tan=Math.tan(this.steer)/L;
       const esc=assist?(1-hand)*clamp((absU-3)/6)*
@@ -6574,14 +6604,8 @@ function overlap(){
    let len=hypot(nx,nz);
    if(len>=rr||len<1e-6)continue;
    nx/=len;nz/=len;
-   phys.x+=nx*(rr-len+.002);phys.z+=nz*(rr-len+.002);
-   let speed=phys.vx*nx+phys.vz*nz;
-   if(speed<0){
-     phys.vx-=nx*speed*1.16;phys.vz-=nz*speed*1.16;
-     const drag=1-min(-speed*.009,.38);
-     phys.vx*=drag;phys.vz*=drag;phys.yawRate*=.64;
-     if(speed< -1.4&&runTime-lastBump>.27){if(state.sound)audio.hit(-speed);lastBump=runTime}
-   }
+   const impact=phys.contact(nx,nz,rr-len,shift);
+   if(impact>1.4&&runTime-lastBump>.27){if(state.sound)audio.hit(impact);lastBump=runTime}
  }
 }
 let prevS=0, lapMoving=false;
